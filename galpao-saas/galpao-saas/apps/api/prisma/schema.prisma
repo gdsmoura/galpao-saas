@@ -1,0 +1,527 @@
+// =================================================================
+// schema.prisma — GalpãoSaaS MVP
+// =================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector")]
+}
+
+
+// =================================================================
+// ENUMS
+// =================================================================
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  AGENT
+}
+
+enum ContactStatus {
+  LEAD
+  QUALIFIED
+  CUSTOMER
+  LOST
+}
+
+enum ConversationStatus {
+  OPEN
+  PENDING    // aguardando atribuição de agente
+  RESOLVED
+  ARCHIVED
+}
+
+// Ponto 1: AiMode substituindo ConversationMode
+enum AiMode {
+  AUTO   // IA responde automaticamente
+  HUMAN  // vendedor assumiu a conversa
+  OFF    // IA silenciosa — monitora sem responder
+}
+
+enum MessageDirection {
+  INBOUND   // recebida do contato
+  OUTBOUND  // enviada pela empresa / IA
+}
+
+enum MessageStatus {
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  AUDIO
+  VIDEO
+  DOCUMENT
+  TEMPLATE
+}
+
+// Ponto 8: MessageSenderType substituindo sentByAi boolean
+enum MessageSenderType {
+  CONTACT  // mensagem vinda do lead/cliente
+  USER     // enviada por um agente humano
+  AI       // enviada pela IA
+  SYSTEM   // mensagem interna / automação
+}
+
+enum KnowledgeFileType {
+  UPLOAD  // arquivo enviado (PDF, DOCX, TXT)
+  MANUAL  // conteúdo digitado diretamente
+  URL     // página importada (futuro)
+}
+
+enum BroadcastStatus {
+  DRAFT
+  RUNNING
+  DONE
+  FAILED
+}
+
+enum RecipientStatus {
+  PENDING
+  SENT
+  FAILED
+}
+  PENDING
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum AuditAction {
+  AI_MODE_CHANGED        // troca de AiMode na conversa
+  CONVERSATION_ASSIGNED  // humano assumiu / foi atribuído
+  DEAL_MOVED             // lead movido no pipeline
+  MESSAGE_SENT           // mensagem enviada (outbound)
+  TEMPLATE_CREATED       // template de mensagem criado
+  CONTACT_CREATED
+  CONTACT_UPDATED
+  USER_CREATED
+  WHATSAPP_CONNECTED
+}
+
+
+// =================================================================
+// TENANT
+// =================================================================
+
+model Company {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  logoUrl   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // relações
+  users            User[]
+  contacts         Contact[]
+  tags             Tag[]
+  conversations    Conversation[]
+  pipelines        Pipeline[]
+  deals            Deal[]
+  broadcasts       Broadcast[]
+  whatsappAccount  WhatsappAccount?
+  aiAgents         AiAgent[]
+  knowledgeFiles   AiKnowledgeFile[]
+  knowledgeChunks  AiKnowledgeChunk[]
+  messageTemplates MessageTemplate[]
+  auditLogs        AuditLog[]
+}
+
+
+// =================================================================
+// USUÁRIOS
+// =================================================================
+
+model User {
+  id           String   @id @default(cuid())
+  companyId    String
+  name         String
+  email        String
+  passwordHash String
+  role         UserRole @default(AGENT)
+  avatarUrl    String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id])
+  conversations Conversation[] @relation("AssignedAgent")
+  messages      Message[]      @relation("SentByUser")
+  auditLogs     AuditLog[]
+
+  @@unique([email, companyId])
+  @@index([companyId])
+}
+
+
+// =================================================================
+// TAGS — Ponto 2
+// =================================================================
+
+model Tag {
+  id        String   @id @default(cuid())
+  companyId String
+  name      String
+  color     String   @default("#6366f1")
+  createdAt DateTime @default(now())
+
+  company     Company      @relation(fields: [companyId], references: [id])
+  contactTags ContactTag[]
+
+  @@unique([companyId, name])
+  @@index([companyId])
+}
+
+model ContactTag {
+  contactId String
+  tagId     String
+  createdAt DateTime @default(now())
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tag     Tag     @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([contactId, tagId])
+}
+
+
+// =================================================================
+// CONTATOS / LEADS
+// =================================================================
+
+model Contact {
+  id        String        @id @default(cuid())
+  companyId String
+  name      String
+  phone     String        // formato E.164: +5551999999999
+  email     String?
+  status    ContactStatus @default(LEAD)
+  notes     String?
+  source    String?       // "whatsapp" | "manual" | "import"
+  metadata  Json?         // dados extras da qualificação da IA
+  deletedAt DateTime?
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  // tags removidas do array primitivo — Ponto 2
+  company       Company        @relation(fields: [companyId], references: [id])
+  contactTags   ContactTag[]
+  conversations Conversation[]
+  deals         Deal[]
+  broadcastRecipients BroadcastRecipient[]
+
+  @@unique([phone, companyId])
+  @@index([companyId])
+  @@index([companyId, status])
+}
+
+
+// =================================================================
+// CONVERSAS
+// =================================================================
+
+model Conversation {
+  id            String             @id @default(cuid())
+  companyId     String
+  contactId     String
+  agentId       String?            // nulo = não atribuído
+  aiAgentId     String?            // qual agente de IA está nessa conversa
+  status        ConversationStatus @default(OPEN)
+  aiMode        AiMode             @default(AUTO) // Ponto 1
+  channel       String             @default("whatsapp")
+  lastMessageAt DateTime?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  company  Company   @relation(fields: [companyId], references: [id])
+  contact  Contact   @relation(fields: [contactId], references: [id])
+  agent    User?     @relation("AssignedAgent", fields: [agentId], references: [id])
+  aiAgent  AiAgent?  @relation(fields: [aiAgentId], references: [id])
+  messages Message[]
+
+  @@index([companyId])
+  @@index([companyId, status])
+  @@index([contactId])
+}
+
+
+// =================================================================
+// MENSAGENS — Ponto 8
+// =================================================================
+
+model Message {
+  id             String            @id @default(cuid())
+  conversationId String
+  companyId      String
+  sentByUserId   String?           // preenchido quando senderType = USER
+  senderType     MessageSenderType // CONTACT | USER | AI | SYSTEM
+  direction      MessageDirection
+  type           MessageType       @default(TEXT)
+  content        String
+  mediaUrl       String?
+  status         MessageStatus     @default(SENT)
+  waMessageId    String?           @unique // ID retornado pelo WhatsApp Cloud API
+  createdAt      DateTime          @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id])
+  sentByUser   User?        @relation("SentByUser", fields: [sentByUserId], references: [id])
+
+  @@index([conversationId])
+  @@index([companyId])
+}
+
+
+// =================================================================
+// PIPELINE — Ponto 10 (PipelineStage) e Ponto 9 (companyId em Deal)
+// =================================================================
+
+model Pipeline {
+  id        String   @id @default(cuid())
+  companyId String
+  name      String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company         @relation(fields: [companyId], references: [id])
+  stages  PipelineStage[]
+
+  @@index([companyId])
+}
+
+// Ponto 10: renomeado de Stage para PipelineStage
+model PipelineStage {
+  id         String   @id @default(cuid())
+  pipelineId String
+  name       String
+  order      Int
+  color      String   @default("#6366f1")
+  createdAt  DateTime @default(now())
+
+  pipeline Pipeline @relation(fields: [pipelineId], references: [id])
+  deals    Deal[]
+
+  @@index([pipelineId])
+}
+
+// Ponto 9: companyId adicionado para isolamento multi-tenant
+model Deal {
+  id         String    @id @default(cuid())
+  companyId  String
+  stageId    String
+  contactId  String
+  title      String
+  value      Decimal?  @db.Decimal(12, 2)
+  notes      String?
+  expectedAt DateTime?
+  wonAt      DateTime?
+  lostAt     DateTime?
+  lostReason String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  company Company       @relation(fields: [companyId], references: [id])
+  stage   PipelineStage @relation(fields: [stageId], references: [id])
+  contact Contact       @relation(fields: [contactId], references: [id])
+
+  @@index([companyId])
+  @@index([stageId])
+  @@index([contactId])
+}
+
+
+// =================================================================
+// WHATSAPP — Ponto 3
+// =================================================================
+
+// Ponto 3: renomeado de WhatsAppConfig para WhatsappAccount
+model WhatsappAccount {
+  id            String   @id @default(cuid())
+  companyId     String   @unique
+  phoneNumberId String   // PHONE_NUMBER_ID do Meta
+  wabaId        String   // WABA_ID
+  accessToken   String   // armazenar sempre criptografado em produção
+  webhookSecret String   // usado para validar assinatura do webhook
+  displayName   String?  // nome do número no WhatsApp Business
+  phoneNumber   String?  // número legível: +5551999999999
+  isActive      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id])
+  webhookEvents WebhookEvent[]
+}
+
+// Ponto 6: WebhookEvent para garantir idempotência
+model WebhookEvent {
+  id                String             @id @default(cuid())
+  whatsappAccountId String?
+  waMessageId       String?            @unique // chave de idempotência
+  eventHash         String?            @unique // fallback: SHA256 do payload bruto
+  source            String             @default("whatsapp")
+  payload           Json               // payload bruto do Meta
+  status            WebhookEventStatus @default(PENDING)
+  error             String?            // mensagem de erro se FAILED
+  processedAt       DateTime?
+  createdAt         DateTime           @default(now())
+
+  whatsappAccount WhatsappAccount? @relation(fields: [whatsappAccountId], references: [id])
+
+  @@index([waMessageId])
+  @@index([status])
+  @@index([whatsappAccountId])
+}
+
+
+// =================================================================
+// IA — Pontos 4 e 5
+// =================================================================
+
+// Ponto 4: AiAgent — agente treinável por empresa
+model AiAgent {
+  id             String   @id @default(cuid())
+  companyId      String
+  name           String
+  behaviorPrompt String   @db.Text  // system prompt base do agente
+  tone           String?            // "formal" | "amigável" | "técnico"
+  rules          String?  @db.Text  // regras adicionais e restrições
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  company       Company        @relation(fields: [companyId], references: [id])
+  conversations Conversation[]
+
+  @@index([companyId])
+}
+
+// Ponto 5: AiKnowledgeFile — representa o arquivo/fonte original
+model AiKnowledgeFile {
+  id        String            @id @default(cuid())
+  companyId String
+  name      String
+  type      KnowledgeFileType
+  fileUrl   String?           // preenchido quando type = UPLOAD
+  mimeType  String?           // "application/pdf", "text/plain", etc.
+  isActive  Boolean           @default(true)
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  company Company           @relation(fields: [companyId], references: [id])
+  chunks  AiKnowledgeChunk[]
+
+  @@index([companyId])
+}
+
+// Ponto 5: AiKnowledgeChunk — unidade semântica da base de conhecimento
+model AiKnowledgeChunk {
+  id        String                       @id @default(cuid())
+  companyId String
+  fileId    String?                      // nulo = chunk manual avulso (sem arquivo pai)
+  title     String?
+  content   String                       @db.Text
+  embedding Unsupported("vector(1536)")? // embedding gerado via OpenAI
+  isActive  Boolean                      @default(true)
+  createdAt DateTime                     @default(now())
+  updatedAt DateTime                     @updatedAt
+
+  company Company          @relation(fields: [companyId], references: [id])
+  file    AiKnowledgeFile? @relation(fields: [fileId], references: [id])
+
+  @@index([companyId])
+  @@index([fileId])
+}
+
+
+// =================================================================
+// TEMPLATES
+// =================================================================
+
+model MessageTemplate {
+  id           String   @id @default(cuid())
+  companyId    String
+  name         String
+  content      String
+  category     String?
+  waTemplateId String?  // ID aprovado pelo Meta (apenas templates oficiais)
+  isApproved   Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id])
+
+  @@index([companyId])
+}
+
+
+// =================================================================
+// AUDITORIA — Ponto 7
+// =================================================================
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  companyId  String
+  userId     String?     // nulo = ação da IA ou do sistema
+  action     AuditAction
+  entityType String      // "Conversation" | "Deal" | "Contact" | etc.
+  entityId   String      // ID da entidade afetada
+  before     Json?       // estado antes da ação
+  after      Json?       // estado depois da ação
+  meta       Json?       // contexto adicional livre (IP, canal, etc.)
+  createdAt  DateTime    @default(now())
+
+  company Company @relation(fields: [companyId], references: [id])
+  user    User?   @relation(fields: [userId], references: [id])
+
+  @@index([companyId])
+  @@index([companyId, action])
+  @@index([entityType, entityId])
+}
+
+
+// =================================================================
+// BROADCASTS
+// =================================================================
+
+model Broadcast {
+  id        String          @id @default(cuid())
+  companyId String
+  name      String
+  message   String          @db.Text
+  status    BroadcastStatus @default(DRAFT)
+  sentAt    DateTime?
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  company    Company              @relation(fields: [companyId], references: [id])
+  recipients BroadcastRecipient[]
+
+  @@index([companyId])
+}
+
+model BroadcastRecipient {
+  id          String          @id @default(cuid())
+  broadcastId String
+  contactId   String
+  status      RecipientStatus @default(PENDING)
+  waMessageId String?
+  error       String?
+  sentAt      DateTime?
+
+  broadcast Broadcast @relation(fields: [broadcastId], references: [id])
+  contact   Contact   @relation(fields: [contactId], references: [id])
+
+  @@unique([broadcastId, contactId])
+  @@index([broadcastId])
+}

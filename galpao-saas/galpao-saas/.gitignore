@@ -1,0 +1,25 @@
+# dependencies
+node_modules
+.pnpm-store
+
+# build
+dist
+.next
+.turbo
+
+# env — NUNCA subir para o git
+.env
+.env.local
+.env.production
+.env.production.local
+
+# prisma
+prisma/migrations/*.sql.bak
+
+# nginx certs
+nginx/certs/
+
+# misc
+*.log
+.DS_Store
+coverage
